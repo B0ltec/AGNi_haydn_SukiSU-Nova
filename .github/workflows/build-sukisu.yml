@@ -19,7 +19,7 @@ jobs:
   build:
     name: ${{ inputs.target }}
     runs-on: ubuntu-22.04
-    timeout-minutes: 180
+    timeout-minutes: 300
 
     env:
       ARCH: arm64
@@ -30,10 +30,20 @@ jobs:
       LLVM: "1"
       LLVM_IAS: "1"
       HOSTCC: clang
+      # scripts/gcc-wrapper.py 的 shebang 是 python2，且没有可执行位，
+      # ubuntu-22.04 也没有 python2。关掉 wrapper，直接用 $(REAL_CC) == clang。
+      DISABLE_WRAPPER: "1"
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Fix script permissions
+        run: |
+          set -eux
+          # 仓库在 Windows 上提交，Unix 可执行位全部丢失，CI 里统一补回。
+          find scripts -type f \( -name '*.sh' -o -name '*.py' \) -exec chmod +x {} +
+          chmod +x scripts/config
 
       - name: Free up disk space
         uses: jlumbroso/free-disk-space@main
@@ -82,9 +92,6 @@ jobs:
         run: |
           set -eux
 
-          # Windows 上提交的脚本会丢失可执行位，这里兜底补一次。
-          chmod +x scripts/config
-
           # 旧的 KernelSU 目录和符号链接一律丢弃，换成 SukiSU-Nova。
           rm -rf KernelSU drivers/kernelsu
           git clone --depth=1 --branch main \
@@ -119,13 +126,13 @@ jobs:
       - name: Build kernel
         run: |
           set -eux
-          make -j"$(nproc --ignore=2)" O=out ARCH=arm64
+          make -j"$(nproc)" O=out ARCH=arm64
 
       - name: Build kernelsu.ko (LKM target)
         if: ${{ inputs.target == 'lkm' }}
         run: |
           set -eux
-          make -j"$(nproc --ignore=2)" O=out ARCH=arm64 modules
+          make -j"$(nproc)" O=out ARCH=arm64 modules
           mkdir -p artifact
           ko="$(find out -name kernelsu.ko -print -quit)"
           test -n "$ko"
