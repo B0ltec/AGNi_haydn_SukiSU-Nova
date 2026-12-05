@@ -185,6 +185,20 @@ jobs:
             KernelSU/kernel/manager/pkg_observer.c
           grep -n 'ksu_handle_event' KernelSU/kernel/manager/pkg_observer.c
 
+          # 5.4 的 struct clocksource（clocksource.h:82-94）没有 vdso_clock_mode
+          # 字段（5.9+ 才有），cpu_spoof 里"把 curr_clocksource 的 vdso 模式重置为
+          # ARCHTIMER"这一步在 5.4 上无法执行，整块注释掉。代价：CPU 伪装后 vdso
+          # 仍按原 clocksource 计时的模式走，不影响 su 功能。
+          perl -0777 -pi -e 's{\n([ \t]+)\{\n([ \t]+)struct clocksource \*\*curr_cs_ptr =.*?\n\1\}\n}{\n#if 0 \/* 5.4: struct clocksource has no vdso_clock_mode *\/\n#endif\n}s' \
+            KernelSU/kernel/extension/cpu_spoof.c
+          grep -n 'has no vdso_clock_mode' KernelSU/kernel/extension/cpu_spoof.c
+
+          # 5.4 的 struct seccomp（seccomp.h:29-32）只有 mode 和 filter，没有
+          # filter_count（5.9+ 才有），清空 seccomp 时不需要（也无法）重置它。
+          sed -i '/atomic_set(&current->seccomp.filter_count, 0);/d' \
+            KernelSU/kernel/policy/app_profile.c
+          grep -c 'filter_count' KernelSU/kernel/policy/app_profile.c || true
+
           # 5.8 才把 probe_kernel_* 改名为 *_kernel_nofault。5.4 上直接映射回去，
           # 语义一致（都是不死循环的探针访问）。用 Kbuild 的 -include 强制把垫片
           # 带进 SukiSU 的每个 .c，不用改上游源码。
@@ -193,12 +207,21 @@ jobs:
             '#define _KSU_54COMPAT_H' \
             '#include <linux/version.h>' \
             '#include <linux/uaccess.h>' \
+            '#include <linux/sched/task.h>' \
+            '#include <linux/sched/signal.h>' \
             '#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0)' \
             '#include <asm/pgtable.h>' \
             '#define copy_from_kernel_nofault(dst, src, size) probe_kernel_read(dst, src, size)' \
             '#define copy_to_kernel_nofault(dst, src, size)   probe_kernel_write(dst, src, size)' \
             '#define copy_from_user_nofault(dst, src, size)   copy_from_user(dst, src, size)' \
+            '#define copy_to_user_nofault(dst, src, size)     copy_to_user(dst, src, size)' \
             '#define security_inode_init_security_anon(inode, qname, cinode) (0)' \
+            '#endif' \
+            '#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)' \
+            '/* task_work_add 的第三参数在 5.4 是 bool（true = 需要通知，语义同 TWA_RESUME） */' \
+            '#ifndef TWA_RESUME' \
+            '#define TWA_RESUME true' \
+            '#endif' \
             '#endif' \
             '#endif' \
             > KernelSU/kernel/ksu_54compat.h
