@@ -159,6 +159,26 @@ jobs:
                 sed -i 's/\bstrncpy_from_user_nofault\b/strncpy_from_user/g' "$f"
               done
 
+          # 5.8 才把 probe_kernel_* 改名为 *_kernel_nofault。5.4 上直接映射回去，
+          # 语义一致（都是不死循环的探针访问）。用 Kbuild 的 -include 强制把垫片
+          # 带进 SukiSU 的每个 .c，不用改上游源码。
+          printf '%s\n' \
+            '#ifndef _KSU_54COMPAT_H' \
+            '#define _KSU_54COMPAT_H' \
+            '#include <linux/version.h>' \
+            '#include <linux/uaccess.h>' \
+            '#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0)' \
+            '#define copy_from_kernel_nofault(dst, src, size) probe_kernel_read(dst, src, size)' \
+            '#define copy_to_kernel_nofault(dst, src, size)   probe_kernel_write(dst, src, size)' \
+            '#define copy_from_user_nofault(dst, src, size)   copy_from_user(dst, src, size)' \
+            '#endif' \
+            '#endif' \
+            > KernelSU/kernel/ksu_54compat.h
+
+          sed -i '1i ccflags-y += -include $(srctree)/drivers/kernelsu/ksu_54compat.h' \
+            KernelSU/kernel/Kbuild
+          head -3 KernelSU/kernel/Kbuild
+
           grep -q 'kernelsu' drivers/Makefile || \
             echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
           grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || \
