@@ -128,8 +128,12 @@ jobs:
 
           # 非 GKI (5.4 lahaina)：KPM 需要 KALLSYMS/KALLSYMS_ALL，这里显式打开，
           # 不依赖 Kconfig 的 select（defconfig 直出时更可控）。
+          # MODULE_REL_CRCS：arm64 不自动 select 它，而 RELOCATABLE 内核是 PIE，
+          # 未开启时 CRC 表用 32 位绝对重定位，ld.lld 会报
+          # "R_AARCH64_ABS32 cannot be used against symbol __crc_xxx"。
           bash scripts/config --file "arch/arm64/configs/$DEFCONFIG" \
-            -e KSU -e KSU_MANUAL_SU -e KPM -e KALLSYMS -e KALLSYMS_ALL -d KSU_DEBUG
+            -e KSU -e KSU_MANUAL_SU -e KPM -e KALLSYMS -e KALLSYMS_ALL \
+            -e MODULE_REL_CRCS -d KSU_DEBUG
 
       - name: Select built-in or module
         run: |
