@@ -161,9 +161,15 @@ jobs:
         if: ${{ inputs.target == 'lkm' }}
         run: |
           set -eux
-          make -j"$(nproc)" O=out ARCH=arm64 modules
+          # 只编译 kernelsu 这一个外部模块。M= 模式下产物落在源码目录
+          # （drivers/kernelsu/），不在 out/ 下，所以两个位置都找。
+          # 万一 M= 走不通，退回全量 modules 构建，免得整个 run 白跑。
+          make -j"$(nproc)" O=out ARCH=arm64 M=drivers/kernelsu modules || {
+            echo "WARNING: M=drivers/kernelsu failed, falling back to full modules build"
+            make -j"$(nproc)" O=out ARCH=arm64 modules
+          }
           mkdir -p artifact
-          ko="$(find out -name kernelsu.ko -print -quit)"
+          ko="$(find out drivers/kernelsu -name kernelsu.ko -print -quit)"
           test -n "$ko"
           cp "$ko" artifact/kernelsu.ko
           aarch64-linux-android-strip -d artifact/kernelsu.ko || true
