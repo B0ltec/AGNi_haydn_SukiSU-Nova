@@ -140,6 +140,16 @@ jobs:
           fi
           echo "old KSU hooks removed"
 
+          # SukiSU-Nova 是面向 5.10+ 写的，引用了三个 5.4 还没有的头：
+          #   linux/pgtable.h  5.8 才从 asm/pgtable.h 拆出
+          #   linux/minmax.h   5.12 才从 linux/kernel.h 拆出
+          #   linux/hex.h      5.9 才拆出
+          # 加转发头，不改上游模块源码，方便以后更新 SukiSU。
+          mkdir -p include/linux
+          printf '#include <asm/pgtable.h>\n'  > include/linux/pgtable.h
+          printf '#include <linux/kernel.h>\n'  > include/linux/minmax.h
+          printf '#include <linux/kernel.h>\n'  > include/linux/hex.h
+
           grep -q 'kernelsu' drivers/Makefile || \
             echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
           grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || \
