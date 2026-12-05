@@ -172,12 +172,17 @@ jobs:
             '#define copy_from_kernel_nofault(dst, src, size) probe_kernel_read(dst, src, size)' \
             '#define copy_to_kernel_nofault(dst, src, size)   probe_kernel_write(dst, src, size)' \
             '#define copy_from_user_nofault(dst, src, size)   copy_from_user(dst, src, size)' \
-            '#ifndef __p4d_to_phys' \
-            '#define __p4d_to_phys(p4d) __pgd_to_phys((p4d).pgd)' \
-            '#endif' \
+            '#define security_inode_init_security_anon(inode, qname, cinode) (0)' \
             '#endif' \
             '#endif' \
             > KernelSU/kernel/ksu_54compat.h
+
+          # 5.4 的 asm-generic/pgtable.h 无条件把 p4d_leaf 定义成恒 0，导致
+          # SukiSU 的 "#if defined(p4d_leaf)" 成立、但 5.4 没有 __p4d_to_phys。
+          # 该分支在 5.4 上是死代码（p4d_leaf 恒 0），直接排除。
+          sed -i 's/^#if defined(p4d_leaf)$/#if 0 \/* p4d is folded on 5.4 *\//' \
+            KernelSU/kernel/hook/arm64/patch_memory.c
+          grep -n 'p4d is folded' KernelSU/kernel/hook/arm64/patch_memory.c
 
           sed -i '1i ccflags-y += -include $(srctree)/drivers/kernelsu/ksu_54compat.h' \
             KernelSU/kernel/Kbuild
