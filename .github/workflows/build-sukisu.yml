@@ -41,8 +41,10 @@ jobs:
       - name: Fix script permissions and filename collisions
         run: |
           set -eux
-          # 仓库在 Windows 上提交，Unix 可执行位全部丢失，CI 里统一补回。
-          find scripts -type f \( -name '*.sh' -o -name '*.py' \) -exec chmod +x {} +
+          # 仓库在 Windows 上提交，Unix 可执行位全部丢失（全树 419 个 .sh 都是 644），
+          # CI 里统一补回。arch/arm64/kernel/vdso/gen_vdso_offsets.sh 也在这里面。
+          find . -type f \( -name '*.sh' -o -name '*.py' \) -not -path './.git/*' \
+            -exec chmod +x {} +
           chmod +x scripts/config
 
           # Windows 文件系统不区分大小写，内核里并存的 xt_DSCP.h 与 xt_dscp.h
@@ -65,7 +67,18 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             bc bison build-essential ccache curl flex git \
-            libelf-dev libssl-dev python3 rsync xz-utils zip
+            libelf-dev libssl-dev python3 python-is-python3 rsync xz-utils zip
+
+      - name: Provide python2 for mkdtboimg.py
+        run: |
+          set -eux
+          # scripts/Makefile.lib 用 python2 调 scripts/mkdtboimg.py 生成 dtbo.img，
+          # 而 ubuntu-22.04 只有 python3。该脚本除了一处 xrange 之外是 py3 兼容的，
+          # 做最小替换后让 python2 指向 python3。
+          sed -i 's/\bxrange(/range(/g' scripts/mkdtboimg.py
+          sudo ln -sf "$(command -v python3)" /usr/local/bin/python2
+          python2 --version
+          grep -n 'for idx in range' scripts/mkdtboimg.py
 
       - name: Download LLVM 14.0.6
         run: |
