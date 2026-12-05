@@ -159,6 +159,21 @@ jobs:
                 sed -i 's/\bstrncpy_from_user_nofault\b/strncpy_from_user/g' "$f"
               done
 
+          # 5.4 的 struct seccomp_filter（kernel/seccomp.c:139）只有 6 个字段、
+          # 没有 action_cache，也没有 refs/users/wqh。SukiSU 的 seccomp_cache.c
+          # 重定义了该结构并按 5.9 布局写 cache 位图，在 5.4 上会覆盖 prev 指针，
+          # 属于运行时内存破坏。整套机制 5.9 才引入（5.4 grep 不到 action_cache /
+          # SECCOMP_ARCH），这里整体退化为 no-op：只失去"预置 allow 位"的性能优化。
+          printf '%s\n' \
+            '#include <linux/version.h>' \
+            '#include "infra/seccomp_cache.h"' \
+            '' \
+            '/* 5.4 没有 action_cache，重定义 struct seccomp_filter 会错位覆盖内核对象。 */' \
+            'void ksu_seccomp_clear_cache(struct seccomp_filter *filter, int nr) { (void)filter; (void)nr; }' \
+            'void ksu_seccomp_allow_cache(struct seccomp_filter *filter, int nr) { (void)filter; (void)nr; }' \
+            > KernelSU/kernel/infra/seccomp_cache.c
+          grep -c 'action_cache' KernelSU/kernel/infra/seccomp_cache.c || true
+
           # 5.8 才把 probe_kernel_* 改名为 *_kernel_nofault。5.4 上直接映射回去，
           # 语义一致（都是不死循环的探针访问）。用 Kbuild 的 -include 强制把垫片
           # 带进 SukiSU 的每个 .c，不用改上游源码。
