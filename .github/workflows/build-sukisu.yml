@@ -174,6 +174,17 @@ jobs:
             > KernelSU/kernel/infra/seccomp_cache.c
           grep -c 'action_cache' KernelSU/kernel/infra/seccomp_cache.c || true
 
+          # 5.4 的 struct fsnotify_ops（fsnotify_backend.h:116）只有 handle_event，
+          # handle_inode_event 是 5.9+ 的回调。SukiSU 的回调只用到 mask 和 file_name
+          # （pkg_observer.c:68-75），而 5.4 的 handle_event 恰好提供这两个参数
+          # （fsnotify_backend.h:119-120），FS_ISDIR 也存在（第 52 行）。函数体不动，
+          # 只把签名换成 5.4 的形状。fsnotify_alloc_group 已有 >=6.0 分支，无需处理。
+          perl -0777 -pi -e 's{static int ksu_handle_inode_event\(struct fsnotify_mark \*mark, u32 mask, struct inode \*inode, struct inode \*dir,\n\s*const struct qstr \*file_name, u32 cookie\)}{static int ksu_handle_event(struct fsnotify_group *group, struct inode *inode, u32 mask,\n                             const void *data, int data_type, const struct qstr *file_name,\n                             u32 cookie, struct fsnotify_iter_info *iter_info)}' \
+            KernelSU/kernel/manager/pkg_observer.c
+          sed -i 's/\.handle_inode_event = ksu_handle_inode_event,/.handle_event = ksu_handle_event,/' \
+            KernelSU/kernel/manager/pkg_observer.c
+          grep -n 'ksu_handle_event' KernelSU/kernel/manager/pkg_observer.c
+
           # 5.8 才把 probe_kernel_* 改名为 *_kernel_nofault。5.4 上直接映射回去，
           # 语义一致（都是不死循环的探针访问）。用 Kbuild 的 -include 强制把垫片
           # 带进 SukiSU 的每个 .c，不用改上游源码。
