@@ -128,6 +128,18 @@ jobs:
             https://github.com/SukiSU-Nova/SukiSU-Nova KernelSU
           ln -s ../KernelSU/kernel drivers/kernelsu
 
+          # 这棵树被旧版 KernelSU 打过源码补丁：fs/{open,stat,exec,read_write}.c 里
+          # 无条件调用了 ksu_handle_faccessat/stat/execveat/vfs_read。SukiSU-Nova 走
+          # kprobe 动态 hook，既不提供这些符号也不需要在源码里埋点，LKM 模式下
+          # 会报 undefined symbol。这里把残留的声明和调用删掉。
+          perl -0777 -pi -e 's{//\s*KernelSU hook\n}{}g; s{extern int ksu_handle_[^;]*;\n\n?}{}g; s{^[ \t]*ksu_handle_[^;]*;[^\n]*\n}{}mg' \
+            fs/open.c fs/stat.c fs/exec.c fs/read_write.c
+          if grep -rn 'ksu_handle_' fs/; then
+            echo "ERROR: old KSU hook references still present"
+            exit 1
+          fi
+          echo "old KSU hooks removed"
+
           grep -q 'kernelsu' drivers/Makefile || \
             echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
           grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || \
