@@ -96,9 +96,10 @@ jobs:
           grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || \
             sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
 
-          # main 分支走 kprobes；5.4 + KPROBES/EXT4_FS 可用。
+          # 非 GKI (5.4 lahaina)：KPM 需要 KALLSYMS/KALLSYMS_ALL，这里显式打开，
+          # 不依赖 Kconfig 的 select（defconfig 直出时更可控）。
           bash scripts/config --file "arch/arm64/configs/$DEFCONFIG" \
-            -e KSU -e KSU_MANUAL_SU -d KSU_DEBUG -d KPM
+            -e KSU -e KSU_MANUAL_SU -e KPM -e KALLSYMS -e KALLSYMS_ALL -d KSU_DEBUG
 
       - name: Select built-in or module
         run: |
