@@ -179,46 +179,28 @@ jobs:
           make O=out ARCH=arm64 "$DEFCONFIG"
           grep -E '^CONFIG_(KSU|KSU_MANUAL_SU|KPM|KPROBES|EXT4_FS)=' out/.config || true
 
-      - name: Quick module compile check
+      - name: Prepare and build kernelsu.ko (LKM target)
         if: ${{ inputs.target == 'lkm' }}
         run: |
           set -eux
-          # 只准备头文件/脚本并编译 kernelsu 模块，5~8 分钟就能暴露 SukiSU 源码的
-          # 兼容性问题；完整内核要 25 分钟以上，没必要每次都等到底才发现头文件错误。
-          # KBUILD_MODPOST_WARN 让「缺 Module.symvers 导致的 undefined」只报警告，
-          # 这样看到的都是真正的编译错误，而不是内核还没编完造成的误报。
+          # 只准备头文件/脚本并编译 kernelsu 模块，不编内核（5~8 分钟）。
+          # KBUILD_MODPOST_WARN 让「缺 Module.symvers 导致的 undefined」只报警告。
           make -j"$(nproc)" O=out ARCH=arm64 modules_prepare
           make -j"$(nproc)" O=out ARCH=arm64 M=drivers/kernelsu \
             KBUILD_MODPOST_WARN=1 modules
 
-      - name: Build kernel
-        run: |
-          set -eux
-          if [ "${{ inputs.target }}" = "lkm" ]; then
-            # 只要 kernelsu.ko，不生成 dtb/dtbo：省时间，也不依赖 python2。
-            # Image 会产出 vmlinux 与 Module.symvers，下面的 make modules 需要它们。
-            make -j"$(nproc)" O=out ARCH=arm64 Image
-          else
-            make -j"$(nproc)" O=out ARCH=arm64
-          fi
-
-      - name: Build kernelsu.ko (LKM target)
-        if: ${{ inputs.target == 'lkm' }}
-        run: |
-          set -eux
-          # 只编译 kernelsu 这一个外部模块。M= 模式下产物落在源码目录
-          # （drivers/kernelsu/），不在 out/ 下，所以两个位置都找。
-          # 万一 M= 走不通，退回全量 modules 构建，免得整个 run 白跑。
-          make -j"$(nproc)" O=out ARCH=arm64 M=drivers/kernelsu modules || {
-            echo "WARNING: M=drivers/kernelsu failed, falling back to full modules build"
-            make -j"$(nproc)" O=out ARCH=arm64 modules
-          }
           mkdir -p artifact
           ko="$(find out drivers/kernelsu -name kernelsu.ko -print -quit)"
           test -n "$ko"
           cp "$ko" artifact/kernelsu.ko
           aarch64-linux-android-strip -d artifact/kernelsu.ko || true
           ls -lh artifact/kernelsu.ko
+
+      - name: Build kernel (kernel target)
+        if: ${{ inputs.target == 'kernel' }}
+        run: |
+          set -eux
+          make -j"$(nproc)" O=out ARCH=arm64
 
       - name: Package AnyKernel3 (kernel target)
         if: ${{ inputs.target == 'kernel' }}
