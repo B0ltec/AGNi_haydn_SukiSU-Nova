@@ -258,8 +258,16 @@ jobs:
             security/selinux/av_permissions.h \
             || make -j"$(nproc)" O=out ARCH=arm64 security/selinux/
 
-          make -j"$(nproc)" O=out ARCH=arm64 M=drivers/kernelsu \
-            KBUILD_MODPOST_WARN=1 modules
+          # -k 让 make 不要在第一个错误处停下，把所有能编的文件都编完，
+          # 一次拿到全部编译错误，省掉一轮一轮的等待。
+          # KBUILD_MODPOST_WARN：缺 Module.symvers 时把 undefined 降级为警告。
+          if ! make -k -j"$(nproc)" O=out ARCH=arm64 M=drivers/kernelsu \
+                 KBUILD_MODPOST_WARN=1 modules 2>&1 | tee /tmp/ksu-build.log; then
+            echo "===== 编译错误汇总（全部）====="
+            grep -E '(^|/)drivers/kernelsu/.*(error|Error)' /tmp/ksu-build.log | head -80
+            echo "===== 汇总结束 ====="
+            exit 1
+          fi
 
           mkdir -p artifact
           ko="$(find out drivers/kernelsu -name kernelsu.ko -print -quit)"
