@@ -1,0 +1,156 @@
+name: Build AGNi haydn with SukiSU-Nova
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "kernel = 完整内核(内置 SukiSU) / lkm = 只输出 kernelsu.ko"
+        type: choice
+        required: true
+        default: kernel
+        options:
+          - kernel
+          - lkm
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ inputs.target }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+
+    env:
+      ARCH: arm64
+      SUBARCH: arm64
+      DEFCONFIG: agni_haydn_defconfig
+      CROSS_COMPILE: aarch64-linux-android-
+      CROSS_COMPILE_COMPAT: arm-linux-androideabi-
+      LLVM: "1"
+      LLVM_IAS: "1"
+      HOSTCC: clang
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free up disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          large-packages: true
+          swap-storage: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential ccache curl flex git \
+            libelf-dev libssl-dev python3 rsync xz-utils zip
+
+      - name: Download LLVM 14.0.6
+        run: |
+          set -eux
+          mkdir -p "$RUNNER_TEMP/llvm"
+          curl -L --retry 3 --retry-delay 5 \
+            -o "$RUNNER_TEMP/llvm.tar.xz" \
+            "https://kernel.org/pub/tools/llvm/files/llvm-14.0.6-x86_64.tar.xz"
+          tar -xJf "$RUNNER_TEMP/llvm.tar.xz" -C "$RUNNER_TEMP/llvm" --strip-components=1
+
+          # 这棵内核的 Makefile 使用 CROSS_COMPILE 前缀调用 clang/ld.lld，
+          # 这里生成 aarch64/arm 前缀的软链接。
+          for tool in clang clang++ ld.lld llvm-ar llvm-nm llvm-objcopy \
+                      llvm-objdump llvm-readelf llvm-size llvm-strip; do
+            ln -sf "$RUNNER_TEMP/llvm/bin/$tool" "$RUNNER_TEMP/llvm/bin/aarch64-linux-android-$tool"
+            ln -sf "$RUNNER_TEMP/llvm/bin/$tool" "$RUNNER_TEMP/llvm/bin/arm-linux-androideabi-$tool"
+          done
+
+          echo "$RUNNER_TEMP/llvm/bin" >> "$GITHUB_PATH"
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/llvm/bin/clang" --version
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-${{ github.sha }}
+          restore-keys: |
+            ccache-
+
+      - name: Integrate SukiSU-Nova
+        run: |
+          set -eux
+
+          # 旧的 KernelSU 目录和符号链接一律丢弃，换成 SukiSU-Nova。
+          rm -rf KernelSU drivers/kernelsu
+          git clone --depth=1 --branch main \
+            https://github.com/SukiSU-Nova/SukiSU-Nova KernelSU
+          ln -s ../KernelSU/kernel drivers/kernelsu
+
+          grep -q 'kernelsu' drivers/Makefile || \
+            echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
+          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || \
+            sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+
+          # main 分支走 kprobes；5.4 + KPROBES/EXT4_FS 可用。
+          scripts/config --file "arch/arm64/configs/$DEFCONFIG" \
+            -e KSU -e KSU_MANUAL_SU -d KSU_DEBUG -d KPM
+
+      - name: Select built-in or module
+        run: |
+          set -eux
+          if [ "${{ inputs.target }}" = "lkm" ]; then
+            scripts/config --file "arch/arm64/configs/$DEFCONFIG" -m KSU
+          else
+            scripts/config --file "arch/arm64/configs/$DEFCONFIG" -e KSU
+          fi
+
+      - name: Configure kernel
+        run: |
+          set -eux
+          make O=out ARCH=arm64 "$DEFCONFIG"
+          grep -E '^CONFIG_(KSU|KSU_MANUAL_SU|KPM|KPROBES|EXT4_FS)=' out/.config || true
+
+      - name: Build kernel
+        run: |
+          set -eux
+          make -j"$(nproc --ignore=2)" O=out ARCH=arm64
+
+      - name: Build kernelsu.ko (LKM target)
+        if: ${{ inputs.target == 'lkm' }}
+        run: |
+          set -eux
+          make -j"$(nproc --ignore=2)" O=out ARCH=arm64 modules
+          mkdir -p artifact
+          ko="$(find out -name kernelsu.ko -print -quit)"
+          test -n "$ko"
+          cp "$ko" artifact/kernelsu.ko
+          aarch64-linux-android-strip -d artifact/kernelsu.ko || true
+          ls -lh artifact/kernelsu.ko
+
+      - name: Package AnyKernel3 (kernel target)
+        if: ${{ inputs.target == 'kernel' }}
+        run: |
+          set -eux
+          for f in Image dtb.img dtbo.img; do
+            test -f "out/arch/arm64/boot/$f"
+          done
+
+          rm -rf artifact/zip
+          mkdir -p artifact/zip
+          cp -a anykernel3/. artifact/zip/
+          cp out/arch/arm64/boot/Image    artifact/zip/Image
+          cp out/arch/arm64/boot/dtb.img  artifact/zip/dtb.img
+          cp out/arch/arm64/boot/dtbo.img artifact/zip/dtbo.img
+
+          (cd artifact/zip && zip -r9 ../AGNi_haydn_SukiSU-Nova.zip .)
+          rm -rf artifact/zip
+          ls -lh artifact/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AGNi-haydn-${{ inputs.target }}
+          path: artifact/*
+          if-no-files-found: error
