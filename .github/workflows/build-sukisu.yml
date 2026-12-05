@@ -69,16 +69,18 @@ jobs:
             bc bison build-essential ccache curl flex git \
             libelf-dev libssl-dev python3 python-is-python3 rsync xz-utils zip
 
-      - name: Provide python2 for mkdtboimg.py
+      - name: Install python2 for dtbo.img (kernel target only)
+        if: ${{ inputs.target == 'kernel' }}
         run: |
           set -eux
-          # scripts/Makefile.lib 用 python2 调 scripts/mkdtboimg.py 生成 dtbo.img，
-          # 而 ubuntu-22.04 只有 python3。该脚本除了一处 xrange 之外是 py3 兼容的，
-          # 做最小替换后让 python2 指向 python3。
-          sed -i 's/\bxrange(/range(/g' scripts/mkdtboimg.py
-          sudo ln -sf "$(command -v python3)" /usr/local/bin/python2
+          # scripts/Makefile.lib 用 python2 调 mkdtboimg.py，脚本里 str/bytes 混用，
+          # 无法用 python3 顶替，这里装真的 python2.7（只给 kernel 目标用）。
+          sudo apt-get install -y software-properties-common
+          sudo add-apt-repository -y ppa:deadsnakes/ppa
+          sudo apt-get update
+          sudo apt-get install -y python2.7
+          sudo ln -sf /usr/bin/python2.7 /usr/local/bin/python2
           python2 --version
-          grep -n 'for idx in range' scripts/mkdtboimg.py
 
       - name: Download LLVM 14.0.6
         run: |
@@ -147,7 +149,13 @@ jobs:
       - name: Build kernel
         run: |
           set -eux
-          make -j"$(nproc)" O=out ARCH=arm64
+          if [ "${{ inputs.target }}" = "lkm" ]; then
+            # 只要 kernelsu.ko，不生成 dtb/dtbo：省时间，也不依赖 python2。
+            # Image 会产出 vmlinux 与 Module.symvers，下面的 make modules 需要它们。
+            make -j"$(nproc)" O=out ARCH=arm64 Image
+          else
+            make -j"$(nproc)" O=out ARCH=arm64
+          fi
 
       - name: Build kernelsu.ko (LKM target)
         if: ${{ inputs.target == 'lkm' }}
