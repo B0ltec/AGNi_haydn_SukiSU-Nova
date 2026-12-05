@@ -38,12 +38,20 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Fix script permissions
+      - name: Fix script permissions and filename collisions
         run: |
           set -eux
           # 仓库在 Windows 上提交，Unix 可执行位全部丢失，CI 里统一补回。
           find scripts -type f \( -name '*.sh' -o -name '*.py' \) -exec chmod +x {} +
           chmod +x scripts/config
+
+          # Windows 文件系统不区分大小写，内核里并存的 xt_DSCP.h 与 xt_dscp.h
+          # 这类文件无法同时检出，小写那个被改名成 "xt_dscp (2).h"。文件名带空格
+          # 会让 Makefile 把一份文件拆成两个 target（headers_install 失败）。
+          # Linux 上还原回原名。
+          find . -type f -name '* (2).*' -print0 | while IFS= read -r -d '' f; do
+            mv -v "$f" "${f/ (2)/}"
+          done
 
       - name: Free up disk space
         uses: jlumbroso/free-disk-space@main
