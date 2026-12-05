@@ -41,10 +41,17 @@ jobs:
       - name: Fix script permissions and filename collisions
         run: |
           set -eux
-          # 仓库在 Windows 上提交，Unix 可执行位全部丢失（全树 419 个 .sh 都是 644），
-          # CI 里统一补回。arch/arm64/kernel/vdso/gen_vdso_offsets.sh 也在这里面。
-          find . -type f \( -name '*.sh' -o -name '*.py' \) -not -path './.git/*' \
-            -exec chmod +x {} +
+          # 仓库在 Windows 上提交，Unix 可执行位全部丢失（全树 419 个 .sh、48 个 .pl
+          # 都是 644），CI 里统一补回。generate_initcall_order.pl 就在这里。
+          find . -type f \( -name '*.sh' -o -name '*.py' -o -name '*.pl' \) \
+            -not -path './.git/*' -exec chmod +x {} +
+
+          # 兜底：凡是带 shebang 的文件都补上执行位，免得下次又漏掉别的扩展名
+          # 或无扩展名的脚本（内核里这类脚本不少）。
+          grep -rIl -m1 '^#!' --exclude-dir=.git . 2>/dev/null | while IFS= read -r f; do
+            chmod +x "$f"
+          done
+
           chmod +x scripts/config
 
           # Windows 文件系统不区分大小写，内核里并存的 xt_DSCP.h 与 xt_dscp.h
