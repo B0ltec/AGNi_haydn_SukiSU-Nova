@@ -4,13 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       target:
-        description: "kernel = 完整内核(内置 SukiSU) / lkm = 只输出 kernelsu.ko"
+        description: "kernel=完整内核(内置SukiSU) / lkm=只编模块(仅验证编译,产物不可加载) / lkm-full=先编内核出Module.symvers再编可加载的.ko"
         type: choice
         required: true
         default: kernel
         options:
           - kernel
           - lkm
+          - lkm-full
 
 permissions:
   contents: read
@@ -63,7 +64,8 @@ jobs:
           done
 
       - name: Free up disk space
-        if: ${{ inputs.target == 'kernel' }}
+        # lkm 只编模块，用不到这块；kernel 和 lkm-full 都要完整编一次内核。
+        if: ${{ inputs.target != 'lkm' }}
         uses: jlumbroso/free-disk-space@main
         with:
           tool-cache: false
@@ -267,10 +269,13 @@ jobs:
       - name: Select built-in or module
         run: |
           set -eux
-          if [ "${{ inputs.target }}" = "lkm" ]; then
-            bash scripts/config --file "arch/arm64/configs/$DEFCONFIG" -m KSU
-          else
+          # 只有 kernel 目标要 builtin（kernelsu.o 进 vmlinux）。
+          # lkm / lkm-full 都要 CONFIG_KSU=m，否则 kernelsu 会被编进 vmlinux，
+          # M=drivers/kernelsu 就没有内核可编了。
+          if [ "${{ inputs.target }}" = "kernel" ]; then
             bash scripts/config --file "arch/arm64/configs/$DEFCONFIG" -e KSU
+          else
+            bash scripts/config --file "arch/arm64/configs/$DEFCONFIG" -m KSU
           fi
 
       - name: Configure kernel
@@ -310,6 +315,84 @@ jobs:
           test -n "$ko"
           cp "$ko" artifact/kernelsu.ko
           aarch64-linux-android-strip -d artifact/kernelsu.ko || true
+          ls -lh artifact/kernelsu.ko
+
+      - name: Build kernel then kernelsu.ko (lkm-full target)
+        if: ${{ inputs.target == 'lkm-full' }}
+        run: |
+          set -euxo pipefail
+
+          # ---- 阶段 1：编 vmlinux，目的是拿到 Module.symvers ----
+          # 为什么编 vmlinux 就够了（不编 dtbs、因此不需要 python2）：
+          #   scripts/link-vmlinux.sh:353 在链接末尾执行
+          #     make -f scripts/Makefile.modpost MODPOST_VMLINUX=1
+          #   scripts/Makefile.modpost:52 在非 KBUILD_EXTMOD 时给 modpost 传
+          #     -o $(objtree)/Module.symvers
+          # 所以 vmlinux 一编完，完整的内核导出符号表 + CRC 就落在
+          # out/Module.symvers 里了。这是 M= 编模块时唯一能解析内核符号的来源。
+          if ! make -j"$(nproc)" O=out ARCH=arm64 vmlinux 2>&1 | tee /tmp/kbuild.log; then
+            echo "===== 阶段1失败：vmlinux 构建错误汇总 ====="
+            grep -nE 'error:|Error [0-9]+|\bKilled\b|out of memory|No space left|internal compiler error' \
+              /tmp/kbuild.log | tail -80 || true
+            echo "===== 日志尾部 40 行 ====="
+            tail -40 /tmp/kbuild.log || true
+            exit 1
+          fi
+
+          test -s out/Module.symvers
+          echo "Module.symvers 导出符号数: $(wc -l < out/Module.symvers)"
+          echo "--- 关键符号是否已导出 ---"
+          for s in policydb_read selinux_state sidtab_context_to_sid avc_ss_reset \
+                   hashtab_search hashtab_insert task_work_add kallsyms_lookup_name; do
+            if awk -v s="$s" '$2==s{found=1} END{exit !found}' out/Module.symvers; then
+              echo "  [OK ] $s"
+            else
+              echo "  [MISS] $s  -> 下一阶段 modpost 会硬失败"
+            fi
+          done
+
+          # ---- 阶段 2：用这份 symvers 编模块 ----
+          # 故意不设 KBUILD_MODPOST_WARN：未导出符号必须直接失败，
+          # 而不是像 lkm 目标那样降级成警告、产出装不上的 .ko。
+          # -k 保留，为了把所有编译错误一次抖出来。
+          if ! make -k -j"$(nproc)" O=out ARCH=arm64 M=drivers/kernelsu \
+                 modules 2>&1 | tee /tmp/ksu-build.log; then
+            echo "===== 阶段2失败：模块构建/链接错误汇总 ====="
+            grep -nE 'error:|undefined!|Error [0-9]+' /tmp/ksu-build.log | tail -80 || true
+            echo "===== 日志尾部 40 行 ====="
+            tail -40 /tmp/ksu-build.log || true
+            exit 1
+          fi
+
+          mkdir -p artifact
+          ko="$(find out -name kernelsu.ko -print -quit)"
+          test -n "$ko"
+          cp "$ko" artifact/kernelsu.ko
+
+          # 有 CRC 才说明符号是从 Module.symvers 解析来的，而不是空的。
+          # __versions 节为 0 就代表这份 .ko 在 CONFIG_MODVERSIONS 内核上
+          # 拿不到任何版本信息（lkm 目标就是这样）。
+          RE=""
+          for cand in llvm-readelf "${CROSS_COMPILE}llvm-readelf" readelf; do
+            if command -v "$cand" >/dev/null 2>&1; then RE="$cand"; break; fi
+          done
+          if [ -n "$RE" ]; then
+            echo "=== __versions 节（size 非 0 才算有 CRC）==="
+            "$RE" -W -S artifact/kernelsu.ko | grep -w '__versions' || true
+            echo "=== 未定义符号数 ==="
+            NM=""
+            for cand in llvm-nm "${CROSS_COMPILE}llvm-nm" nm; do
+              if command -v "$cand" >/dev/null 2>&1; then NM="$cand"; break; fi
+            done
+            # 注意：这里不能用 `[ -n "$NM" ] && ...`，set -e 下 && 左侧为假会让脚本退出。
+            if [ -n "$NM" ]; then
+              "$NM" -u artifact/kernelsu.ko | wc -l
+            fi
+          fi
+
+          if command -v llvm-strip >/dev/null 2>&1; then
+            llvm-strip -d artifact/kernelsu.ko || true
+          fi
           ls -lh artifact/kernelsu.ko
 
       - name: Build kernel (kernel target)
