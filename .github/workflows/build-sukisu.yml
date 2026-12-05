@@ -179,6 +179,18 @@ jobs:
           make O=out ARCH=arm64 "$DEFCONFIG"
           grep -E '^CONFIG_(KSU|KSU_MANUAL_SU|KPM|KPROBES|EXT4_FS)=' out/.config || true
 
+      - name: Quick module compile check
+        if: ${{ inputs.target == 'lkm' }}
+        run: |
+          set -eux
+          # 只准备头文件/脚本并编译 kernelsu 模块，5~8 分钟就能暴露 SukiSU 源码的
+          # 兼容性问题；完整内核要 25 分钟以上，没必要每次都等到底才发现头文件错误。
+          # KBUILD_MODPOST_WARN 让「缺 Module.symvers 导致的 undefined」只报警告，
+          # 这样看到的都是真正的编译错误，而不是内核还没编完造成的误报。
+          make -j"$(nproc)" O=out ARCH=arm64 modules_prepare
+          make -j"$(nproc)" O=out ARCH=arm64 M=drivers/kernelsu \
+            KBUILD_MODPOST_WARN=1 modules
+
       - name: Build kernel
         run: |
           set -eux
