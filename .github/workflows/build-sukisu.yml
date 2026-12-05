@@ -82,6 +82,9 @@ jobs:
         run: |
           set -eux
 
+          # Windows 上提交的脚本会丢失可执行位，这里兜底补一次。
+          chmod +x scripts/config
+
           # 旧的 KernelSU 目录和符号链接一律丢弃，换成 SukiSU-Nova。
           rm -rf KernelSU drivers/kernelsu
           git clone --depth=1 --branch main \
@@ -94,16 +97,16 @@ jobs:
             sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
 
           # main 分支走 kprobes；5.4 + KPROBES/EXT4_FS 可用。
-          scripts/config --file "arch/arm64/configs/$DEFCONFIG" \
+          bash scripts/config --file "arch/arm64/configs/$DEFCONFIG" \
             -e KSU -e KSU_MANUAL_SU -d KSU_DEBUG -d KPM
 
       - name: Select built-in or module
         run: |
           set -eux
           if [ "${{ inputs.target }}" = "lkm" ]; then
-            scripts/config --file "arch/arm64/configs/$DEFCONFIG" -m KSU
+            bash scripts/config --file "arch/arm64/configs/$DEFCONFIG" -m KSU
           else
-            scripts/config --file "arch/arm64/configs/$DEFCONFIG" -e KSU
+            bash scripts/config --file "arch/arm64/configs/$DEFCONFIG" -e KSU
           fi
 
       - name: Configure kernel
