@@ -63,6 +63,7 @@ jobs:
           done
 
       - name: Free up disk space
+        if: ${{ inputs.target == 'kernel' }}
         uses: jlumbroso/free-disk-space@main
         with:
           tool-cache: false
@@ -149,6 +150,14 @@ jobs:
           printf '#include <asm/pgtable.h>\n'  > include/linux/pgtable.h
           printf '#include <linux/kernel.h>\n'  > include/linux/minmax.h
           printf '#include <linux/kernel.h>\n'  > include/linux/hex.h
+
+          # 5.4 没有 strncpy_from_user_nofault（5.8 才有），降级成会 fault 的版本。
+          # 这两个调用点都在 execveat/faccessat hook 里读用户传来的路径，此时用户
+          # 内存有效，行为等价。
+          grep -rl 'strncpy_from_user_nofault' KernelSU/kernel/ 2>/dev/null \
+            | while IFS= read -r f; do
+                sed -i 's/\bstrncpy_from_user_nofault\b/strncpy_from_user/g' "$f"
+              done
 
           grep -q 'kernelsu' drivers/Makefile || \
             echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
