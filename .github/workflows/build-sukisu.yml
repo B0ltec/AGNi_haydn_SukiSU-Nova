@@ -168,9 +168,13 @@ jobs:
             '#include <linux/version.h>' \
             '#include <linux/uaccess.h>' \
             '#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0)' \
+            '#include <asm/pgtable.h>' \
             '#define copy_from_kernel_nofault(dst, src, size) probe_kernel_read(dst, src, size)' \
             '#define copy_to_kernel_nofault(dst, src, size)   probe_kernel_write(dst, src, size)' \
             '#define copy_from_user_nofault(dst, src, size)   copy_from_user(dst, src, size)' \
+            '#ifndef __p4d_to_phys' \
+            '#define __p4d_to_phys(p4d) __pgd_to_phys((p4d).pgd)' \
+            '#endif' \
             '#endif' \
             '#endif' \
             > KernelSU/kernel/ksu_54compat.h
@@ -215,6 +219,14 @@ jobs:
           # 只准备头文件/脚本并编译 kernelsu 模块，不编内核（5~8 分钟）。
           # KBUILD_MODPOST_WARN 让「缺 Module.symvers 导致的 undefined」只报警告。
           make -j"$(nproc)" O=out ARCH=arm64 modules_prepare
+
+          # SukiSU 的 infra/file_wrapper.c 会 include security/selinux/include/objsec.h，
+          # 而 objsec.h 要 <flask.h>——那是 genheaders 从 classmap.h 生成的，不在源码里，
+          # modules_prepare 不会产出它，这里单独构建一次。
+          make -j"$(nproc)" O=out ARCH=arm64 security/selinux/flask.h \
+            security/selinux/av_permissions.h \
+            || make -j"$(nproc)" O=out ARCH=arm64 security/selinux/
+
           make -j"$(nproc)" O=out ARCH=arm64 M=drivers/kernelsu \
             KBUILD_MODPOST_WARN=1 modules
 
