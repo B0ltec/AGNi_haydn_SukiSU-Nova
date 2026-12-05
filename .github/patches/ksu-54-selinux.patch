@@ -1,0 +1,607 @@
+diff --git a/kernel/feature/selinux_hide.c b/kernel/feature/selinux_hide.c
+index 1e4ee63..5b7c2c5 100644
+--- a/kernel/feature/selinux_hide.c
++++ b/kernel/feature/selinux_hide.c
+@@ -10,6 +10,8 @@
+ #include <linux/cred.h>
+ #include <linux/cpu.h>
+ #include <linux/memory.h>
++/* page_address()/struct page 在 linux/mm.h，alloc_page() 在 linux/gfp.h */
++#include <linux/mm.h>
+ #include <linux/uaccess.h>
+ #include <linux/init.h>
+ #include <linux/printk.h>
+@@ -69,12 +71,12 @@ typedef ssize_t (*write_op_fn)(struct file *, char *, size_t);
+ 
+ static write_op_fn *selinux_write_op;
+ 
+-static int security_context_to_sid_with_policy(struct selinux_policy *policy, const char *scontext, u32 scontext_len,
++static int security_context_to_sid_with_policy(struct selinux_ss *policy, const char *scontext, u32 scontext_len,
+                                                u32 *sid, u32 def_sid, gfp_t gfp_flags, u32 *orig_sid_p, int *orig_rc_p);
+-static int security_sid_to_context_with_policy(struct selinux_policy *policy, u32 sid, char **scontext,
++static int security_sid_to_context_with_policy(struct selinux_ss *policy, u32 sid, char **scontext,
+                                                u32 *scontext_len);
+ static int security_context_to_sid_live(const char *scontext, u32 scontext_len, u32 *sid);
+-static void security_compute_av_user_with_policy(struct selinux_policy *policy, u32 ssid, u32 tsid, u16 tclass,
++static void security_compute_av_user_with_policy(struct selinux_ss *policy, u32 ssid, u32 tsid, u16 tclass,
+                                                  struct av_decision *avd);
+ static void (*security_dump_masked_av_fn)(struct policydb *policydb, struct context *scontext, struct context *tcontext,
+                                           u16 tclass, u32 permissions, const char *reason) = NULL;
+@@ -445,15 +447,15 @@ static struct page *fake_status = NULL;
+ 
+ static void initialize_fake_status()
+ {
+-    mutex_lock(&selinux_state.status_lock);
++    mutex_lock(&selinux_state.ss->status_lock);
+     if (fake_status)
+         goto out;
+-    if (!selinux_state.status_page) {
++    if (!selinux_state.ss->status_page) {
+         pr_warn("initialize_fake_status: status_page not exist\n");
+         goto out;
+     }
+ 
+-    struct selinux_kernel_status *status = page_address(selinux_state.status_page);
++    struct selinux_kernel_status *status = page_address(selinux_state.ss->status_page);
+     if (!status->enforcing && !ksu_late_loaded) {
+         pr_warn("initialize_fake_status: skip not enforcing\n");
+         goto out;
+@@ -489,7 +491,7 @@ static void initialize_fake_status()
+             new_status->policyload, new_status->enforcing);
+ 
+ out:
+-    mutex_unlock(&selinux_state.status_lock);
++    mutex_unlock(&selinux_state.ss->status_lock);
+ }
+ 
+ typedef int (*sel_open_handle_status_fn)(struct inode *inode, struct file *filp);
+@@ -719,11 +721,11 @@ void __exit ksu_selinux_hide_exit()
+     }
+     mutex_unlock(&selinux_hide_mutex);
+     ksu_unregister_feature_handler(KSU_FEATURE_SELINUX_HIDE);
+-    mutex_lock(&selinux_state.status_lock);
++    mutex_lock(&selinux_state.ss->status_lock);
+     if (fake_status)
+         __free_page(fake_status);
+     fake_status = NULL;
+-    mutex_unlock(&selinux_state.status_lock);
++    mutex_unlock(&selinux_state.ss->status_lock);
+ }
+ 
+ void ksu_selinux_hide_drop_backup_if_unused()
+@@ -867,10 +869,10 @@ out:
+     return rc;
+ }
+ 
+-static int security_context_to_sid_with_policy(struct selinux_policy *policy, const char *scontext, u32 scontext_len,
++static int security_context_to_sid_with_policy(struct selinux_ss *policy, const char *scontext, u32 scontext_len,
+                                                u32 *sid, u32 def_sid, gfp_t gfp_flags, u32 *orig_sid_p, int *orig_rc_p)
+ {
+-    struct selinux_policy *orig_policy;
++    struct selinux_ss *orig_policy;
+     struct policydb *policydb, *orig_policydb;
+     struct sidtab *sidtab, *orig_sidtab;
+     char *scontext2;
+@@ -895,9 +897,15 @@ static int security_context_to_sid_with_policy(struct selinux_policy *policy, co
+     // removed: if (force)
+ retry:
+     rcu_read_lock();
++    /* 5.4 的 ss->policydb 是原地改写的（rules.c 用 memcpy 覆盖），不像 5.10 那样
++     * 换指针就能靠 synchronize_rcu() 保证读者看不到半成品。内核自己读 live 策略
++     * 时一律 read_lock(&state->ss->policy_rwlock)，见 services.c:1278
++     * security_context_to_sid_core()。这里照抄同样的读者侧加锁。
++     * 进入本段后不再有可睡眠分配（ebitmap/context_cpy 都是 GFP_ATOMIC）。 */
++    read_lock(&selinux_state.ss->policy_rwlock);
+     policydb = &policy->policydb;
+     sidtab = policy->sidtab;
+-    orig_policy = rcu_dereference(selinux_state.policy);
++    orig_policy = rcu_dereference(selinux_state.ss);
+     orig_policydb = &orig_policy->policydb;
+     orig_sidtab = orig_policy->sidtab;
+ 
+@@ -930,12 +938,14 @@ retry:
+         *orig_sid_p = orig_sid;
+     if (orig_rc == -ESTALE) {
+         // retry after live policy reload
++        read_unlock(&selinux_state.ss->policy_rwlock);
+         rcu_read_unlock();
+         memcpy(scontext2, scontext, scontext_len);
+         scontext2[scontext_len] = '\0';
+         goto retry;
+     }
+ out_unlock:
++    read_unlock(&selinux_state.ss->policy_rwlock);
+     rcu_read_unlock();
+     if (orig_rc_p)
+         *orig_rc_p = orig_rc;
+@@ -1032,7 +1042,7 @@ out:
+ // parse once like security_context_to_sid(), -EAGAIN if the type mark is stale
+ static int security_context_to_sid_live(const char *scontext, u32 scontext_len, u32 *sid)
+ {
+-    struct selinux_policy *policy;
++    struct selinux_ss *policy;
+     struct context context;
+     char *scontext2;
+     u32 backup_sid;
+@@ -1050,7 +1060,10 @@ static int security_context_to_sid_live(const char *scontext, u32 scontext_len,
+     *sid = SECSID_NULL;
+ retry:
+     rcu_read_lock();
+-    policy = rcu_dereference(selinux_state.policy);
++    /* 同 security_context_to_sid_with_policy：5.4 的 live policydb 是原地改写，
++     * 读者必须持 policy_rwlock（services.c:1278）。 */
++    read_lock(&selinux_state.ss->policy_rwlock);
++    policy = rcu_dereference(selinux_state.ss);
+     rc = backup_string_to_context_struct(&backup_sepolicy->policydb, &policy->policydb, backup_sepolicy->sidtab,
+                                          scontext2, &context, policy->latest_granting, SECSID_NULL);
+     if (rc)
+@@ -1063,12 +1076,14 @@ retry:
+     context_destroy(&context);
+     if (rc == -ESTALE) {
+         // retry after live policy reload
++        read_unlock(&selinux_state.ss->policy_rwlock);
+         rcu_read_unlock();
+         memcpy(scontext2, scontext, scontext_len);
+         scontext2[scontext_len] = '\0';
+         goto retry;
+     }
+ out_unlock:
++    read_unlock(&selinux_state.ss->policy_rwlock);
+     rcu_read_unlock();
+     kfree(scontext2);
+     return rc;
+@@ -1127,26 +1142,12 @@ static int context_struct_to_string(struct policydb *p, struct context *context,
+     return 0;
+ }
+ 
+-static int sidtab_entry_to_string(struct policydb *p, struct sidtab *sidtab, struct sidtab_entry *entry,
+-                                  char **scontext, u32 *scontext_len)
+-{
+-    int rc = sidtab_sid2str_get(sidtab, entry, scontext, scontext_len);
+-
+-    if (rc != -ENOENT)
+-        return rc;
+-
+-    rc = context_struct_to_string(p, &entry->context, scontext, scontext_len);
+-    if (!rc && scontext)
+-        sidtab_sid2str_put(sidtab, entry, *scontext, *scontext_len);
+-    return rc;
+-}
+-
+-static int security_sid_to_context_with_policy(struct selinux_policy *policy, u32 sid, char **scontext,
++static int security_sid_to_context_with_policy(struct selinux_ss *policy, u32 sid, char **scontext,
+                                                u32 *scontext_len)
+ {
+     struct policydb *policydb;
+     struct sidtab *sidtab;
+-    struct sidtab_entry *entry;
++    struct context *entry;
+     int rc = 0;
+ 
+     if (scontext)
+@@ -1158,8 +1159,14 @@ static int security_sid_to_context_with_policy(struct selinux_policy *policy, u3
+     policydb = &policy->policydb;
+     sidtab = policy->sidtab;
+ 
+-    // removed: force
+-    entry = sidtab_search_entry(sidtab, sid);
++    /* 5.4 security/selinux/ss/sidtab.h:99 只有
++     *     struct context *sidtab_search(struct sidtab *s, u32 sid);
++     * 既没有 struct sidtab_entry，也没有 sidtab_search_entry()/
++     * sidtab_sid2str_get()/sidtab_sid2str_put()（这些都到 5.5~5.7 才引入）。
++     * sid2str 只是 "context 字符串" 的缓存，绕过它不改变语义，
++     * 因此按 5.4 services.c:security_sid_to_context_core 的做法直接用
++     * sidtab_search() 取 struct context *，再交 context_struct_to_string 生成。 */
++    entry = sidtab_search(sidtab, sid);
+     if (!entry) {
+         pr_err("SELinux: %s:  unrecognized SID %d\n", __func__, sid);
+         rc = -EINVAL;
+@@ -1167,13 +1174,13 @@ static int security_sid_to_context_with_policy(struct selinux_policy *policy, u3
+     }
+     // removed: only_invalid
+ 
+-    rc = sidtab_entry_to_string(policydb, sidtab, entry, scontext, scontext_len);
++    rc = context_struct_to_string(policydb, entry, scontext, scontext_len);
+ 
+ out_unlock:
+     return rc;
+ }
+ 
+-static void avd_init(struct selinux_policy *policy, struct av_decision *avd)
++static void avd_init(struct selinux_ss *policy, struct av_decision *avd)
+ {
+     avd->allowed = 0;
+     avd->auditallow = 0;
+@@ -1514,7 +1521,7 @@ static void context_struct_compute_av(struct policydb *policydb, struct context
+     type_attribute_bounds_av(policydb, scontext, tcontext, tclass, avd);
+ }
+ 
+-static void __nocfi security_compute_av_user_with_policy(struct selinux_policy *policy, u32 ssid, u32 tsid, u16 tclass,
++static void __nocfi security_compute_av_user_with_policy(struct selinux_ss *policy, u32 ssid, u32 tsid, u16 tclass,
+                                                          struct av_decision *avd)
+ {
+     struct policydb *policydb;
+diff --git a/kernel/include/ksu.h b/kernel/include/ksu.h
+index 91ff02f..cdb89ad 100644
+--- a/kernel/include/ksu.h
++++ b/kernel/include/ksu.h
+@@ -13,7 +13,9 @@ extern bool allow_shell;
+ #ifdef MODULE
+ extern bool ksu_bundled;
+ #endif
+-extern struct selinux_policy *backup_sepolicy;
++/* 5.10 的 struct selinux_policy 在 5.4 叫 struct selinux_ss
++ * （security/selinux/ss/services.h:26），定义见 selinux/rules.c。 */
++extern struct selinux_ss *backup_sepolicy;
+ extern bool ksu_no_custom_rc;
+ 
+ // SukiSU Nova kernel su version full strings
+diff --git a/kernel/selinux/rules.c b/kernel/selinux/rules.c
+index 587f930..a137823 100644
+--- a/kernel/selinux/rules.c
++++ b/kernel/selinux/rules.c
+@@ -15,10 +15,15 @@
+ #include "linux/lsm_audit.h" // IWYU pragma: keep
+ #include "xfrm.h"
+ 
+-struct selinux_policy *backup_sepolicy;
++struct selinux_ss *backup_sepolicy;
+ 
+ #define SELINUX_POLICY_INSTEAD_SELINUX_SS
+ 
++/* 5.10 用 selinux_state.policy_mutex 串行化整段规则改写；5.4 的 selinux_state
++ * 没有这个字段（security/selinux/include/security.h:1-14），用本模块自己的
++ * 互斥量代替，保证"读旧策略 -> 生成新策略 -> 换上"整体互斥。 */
++static DEFINE_MUTEX(ksu_sepolicy_mutex);
++
+ #define ALL NULL
+ 
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0))
+@@ -44,16 +49,17 @@ static void reset_avc_cache(u32 seqno)
+ 
+ void apply_kernelsu_rules()
+ {
+-    struct selinux_policy *pol, *old_pol;
++    struct selinux_ss *pol, *old_pol;
+     struct policydb *db;
++    struct policydb *old_db;
+ 
+     if (!getenforce()) {
+         pr_info("SELinux permissive or disabled, apply rules!\n");
+     }
+ 
+-    mutex_lock(&selinux_state.policy_mutex);
++    mutex_lock(&ksu_sepolicy_mutex);
+ 
+-    old_pol = rcu_dereference_protected(selinux_state.policy, lockdep_is_held(&selinux_state.policy_mutex));
++    old_pol = selinux_state.ss;
+     backup_sepolicy = ksu_dup_sepolicy(old_pol);
+     if (IS_ERR(backup_sepolicy)) {
+         pr_err("failed to create backup sepolicy: %ld\n", PTR_ERR(backup_sepolicy));
+@@ -85,7 +91,12 @@ void apply_kernelsu_rules()
+     db = &pol->policydb;
+ 
+     pol->latest_granting = old_pol->latest_granting + 1;
+-    if (!ksu_set_original_types(db, &old_pol->policydb, pol->latest_granting))
++    /* 5.4 上 ss->policydb 就是唯一那份"当前策略"，ksu_type_is_original() 用指针
++     * 恒等比较（sepolicy.c: ksu_original_types_policy != db），所以登记进台账的
++     * 必须是 &selinux_state.ss->policydb；若登记 &pol->policydb，pol 外壳随后被
++     * kfree，稍后查询既指针不等、又是悬垂指针。此刻 ss->policydb 还是旧内容，
++     * 正好当作 orig_db 的 nprim 上限来源。 */
++    if (!ksu_set_original_types(&selinux_state.ss->policydb, &old_pol->policydb, pol->latest_granting))
+         pr_warn("failed to save original type metadata, use backup lookups\n");
+ 
+     ksu_type(db, KERNEL_SU_DOMAIN, "domain");
+@@ -160,13 +171,33 @@ void apply_kernelsu_rules()
+     ksu_allow(db, "system_server", KERNEL_SU_DOMAIN, "process", "getpgid");
+     ksu_allow(db, "system_server", KERNEL_SU_DOMAIN, "process", "sigkill");
+ 
+-    rcu_assign_pointer(selinux_state.policy, pol);
+-    synchronize_rcu();
+-    ksu_destroy_sepolicy(old_pol);
++    /* 5.4 没有 selinux_state.policy 这个可替换指针：ss 是启动时分配的单例，
++     * 而且锁就嵌在 ss 内部（security/selinux/ss/services.h:4 policy_rwlock），
++     * 内核读者一律 read_lock(&state->ss->policy_rwlock)。换指针会让读者锁到
++     * 旧对象的锁，因此按 5.4 security_load_policy（services.c:2286-2308）的做法：
++     *   1) 锁外把旧 policydb 整份 memcpy 成副本（services.c:2286）；
++     *   2) 只在 write_lock_irq 内 memcpy 换内容 + 抬 latest_granting
++     *      （services.c:2288-2296）；
++     *   3) 锁外销毁旧副本，再 avc_ss_reset（services.c:2299-2307）。
++     * sidtab 不换：KernelSU 只往 policydb 加 type/avtab，已有 sid 仍然有效，
++     * 而且 pol->sidtab 本来就别名旧指针（ksu_dup_sepolicy 只浅拷贝外壳）。 */
++    old_db = kmemdup(&selinux_state.ss->policydb, sizeof(selinux_state.ss->policydb), GFP_KERNEL);
++
++    write_lock_irq(&selinux_state.ss->policy_rwlock);
++    memcpy(&selinux_state.ss->policydb, &pol->policydb, sizeof(pol->policydb));
++    selinux_state.ss->latest_granting = pol->latest_granting;
++    write_unlock_irq(&selinux_state.ss->policy_rwlock);
++
++    if (old_db) {
++        policydb_destroy(old_db);
++        kfree(old_db);
++    }
++    /* policydb 已交接到 ss，只释放外壳，不能再走 ksu_destroy_sepolicy */
++    kfree(pol);
+ 
+-    reset_avc_cache(pol->latest_granting);
++    reset_avc_cache(selinux_state.ss->latest_granting);
+ out_unlock:
+-    mutex_unlock(&selinux_state.policy_mutex);
++    mutex_unlock(&ksu_sepolicy_mutex);
+ }
+ 
+ #define KSU_SEPOLICY_MAX_BATCH_SIZE (8U * 1024U * 1024U)
+@@ -436,8 +467,9 @@ static int apply_one_sepolicy_cmd(struct policydb *db, const struct sepol_data *
+ 
+ int handle_sepolicy(void __user *user_data, u64 data_len)
+ {
+-    struct selinux_policy *pol, *old_pol;
++    struct selinux_ss *pol, *old_pol;
+     struct policydb *db;
++    struct policydb *old_db;
+     struct sepol_batch_cursor cursor;
+     u8 *payload;
+     int ret;
+@@ -466,9 +498,9 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
+         pr_info("SELinux permissive or disabled when handle policy!\n");
+     }
+ 
+-    mutex_lock(&selinux_state.policy_mutex);
++    mutex_lock(&ksu_sepolicy_mutex);
+ 
+-    old_pol = rcu_dereference_protected(selinux_state.policy, lockdep_is_held(&selinux_state.policy_mutex));
++    old_pol = selinux_state.ss;
+     pol = ksu_dup_sepolicy(old_pol);
+     if (IS_ERR(pol)) {
+         ret = PTR_ERR(pol);
+@@ -520,21 +552,42 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
+     }
+ 
+     pol->latest_granting = old_pol->latest_granting + 1;
+-    if (!ksu_advance_original_types(db, &old_pol->policydb, old_pol->latest_granting, pol->latest_granting))
++    if (!ksu_advance_original_types(&selinux_state.ss->policydb, &old_pol->policydb, old_pol->latest_granting,
++                                    pol->latest_granting))
+         pr_warn("failed to carry original type metadata, use backup lookups\n");
+ 
+-    rcu_assign_pointer(selinux_state.policy, pol);
+-    synchronize_rcu();
+-    ksu_destroy_sepolicy(old_pol);
++    /* 5.4 没有 selinux_state.policy 这个可替换指针：ss 是启动时分配的单例，
++     * 而且锁就嵌在 ss 内部（security/selinux/ss/services.h:4 policy_rwlock），
++     * 内核读者一律 read_lock(&state->ss->policy_rwlock)。换指针会让读者锁到
++     * 旧对象的锁，因此按 5.4 security_load_policy（services.c:2286-2308）的做法：
++     *   1) 锁外把旧 policydb 整份 memcpy 成副本（services.c:2286）；
++     *   2) 只在 write_lock_irq 内 memcpy 换内容 + 抬 latest_granting
++     *      （services.c:2288-2296）；
++     *   3) 锁外销毁旧副本，再 avc_ss_reset（services.c:2299-2307）。
++     * sidtab 不换：KernelSU 只往 policydb 加 type/avtab，已有 sid 仍然有效，
++     * 而且 pol->sidtab 本来就别名旧指针（ksu_dup_sepolicy 只浅拷贝外壳）。 */
++    old_db = kmemdup(&selinux_state.ss->policydb, sizeof(selinux_state.ss->policydb), GFP_KERNEL);
++
++    write_lock_irq(&selinux_state.ss->policy_rwlock);
++    memcpy(&selinux_state.ss->policydb, &pol->policydb, sizeof(pol->policydb));
++    selinux_state.ss->latest_granting = pol->latest_granting;
++    write_unlock_irq(&selinux_state.ss->policy_rwlock);
++
++    if (old_db) {
++        policydb_destroy(old_db);
++        kfree(old_db);
++    }
++    /* policydb 已交接到 ss，只释放外壳，不能再走 ksu_destroy_sepolicy */
++    kfree(pol);
+ 
+-    reset_avc_cache(pol->latest_granting);
++    reset_avc_cache(selinux_state.ss->latest_granting);
+     ret = success_cmd_count;
+     goto out_unlock;
+ 
+ out_drop_new_policy:
+     ksu_destroy_sepolicy(pol);
+ out_unlock:
+-    mutex_unlock(&selinux_state.policy_mutex);
++    mutex_unlock(&ksu_sepolicy_mutex);
+ out_free:
+     kvfree(payload);
+ 
+diff --git a/kernel/selinux/sepolicy.c b/kernel/selinux/sepolicy.c
+index 54bc1b9..81566d4 100644
+--- a/kernel/selinux/sepolicy.c
++++ b/kernel/selinux/sepolicy.c
+@@ -78,12 +78,8 @@ static u32 ksu_original_types_generation;
+ #define ksu_hashtab_for_each(htab, cur) ksu_hash_for_each(htab->htable, htab->size, cur)
+ #endif
+ 
+-// symtab_search is introduced on 5.9.0:
+-// https://elixir.bootlin.com/linux/v5.9-rc1/source/security/selinux/ss/symtab.h
+-#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)
+-#define symtab_search(s, name) hashtab_search((s)->table, name)
+-#define symtab_insert(s, name, datum) hashtab_insert((s)->table, name, datum)
+-#endif
++// symtab_search/symtab_insert compat (5.9+) live in sepolicy.h so that
++// feature/selinux_hide.c picks them up too.
+ 
+ #define avtab_for_each(avtab, cur) ksu_hash_for_each(avtab.htable, avtab.nslot, cur)
+ 
+@@ -547,85 +543,81 @@ static bool add_filename_trans(struct policydb *db, const char *s, const char *t
+ {
+     struct type_datum *src, *tgt, *def;
+     struct class_datum *cls;
+-    struct filename_trans_key *new_key = NULL;
++    struct filename_trans *new_ft = NULL;
++    struct filename_trans_datum *datum;
++    struct filename_trans key;
+     int rc;
+ 
+-    src = symtab_search(&db->p_types, s);
++    src = hashtab_search(db->p_types.table, s);
+     if (src == NULL) {
+         pr_warn("source type %s does not exist\n", s);
+         return false;
+     }
+-    tgt = symtab_search(&db->p_types, t);
++    tgt = hashtab_search(db->p_types.table, t);
+     if (tgt == NULL) {
+         pr_warn("target type %s does not exist\n", t);
+         return false;
+     }
+-    cls = symtab_search(&db->p_classes, c);
++    cls = hashtab_search(db->p_classes.table, c);
+     if (cls == NULL) {
+         pr_warn("class %s does not exist\n", c);
+         return false;
+     }
+-    def = symtab_search(&db->p_types, d);
++    def = hashtab_search(db->p_types.table, d);
+     if (def == NULL) {
+         pr_warn("default type %s does not exist\n", d);
+         return false;
+     }
+ 
+-    struct filename_trans_key key;
++    memset(&key, 0, sizeof(key));
++    key.stype = src->value;
+     key.ttype = tgt->value;
+     key.tclass = cls->value;
+     key.name = (char *)o;
+ 
+-    struct filename_trans_datum *last = NULL;
++    /* 5.4 的 filename_trans 一条规则只对应一个源类型（datum 仅 otype），
++     * 查重/插入复用 policydb.c 的 filenametr_hash/cmp（三参数 hashtab_insert）。 */
++    datum = hashtab_search(db->filename_trans, &key);
++    if (datum) {
++        datum->otype = def->value;
++        return true;
++    }
+ 
+-    struct filename_trans_datum *trans = policydb_filenametr_search(db, &key);
+-    while (trans) {
+-        if (ebitmap_get_bit(&trans->stypes, src->value - 1)) {
+-            // Duplicate, overwrite existing data and return
+-            trans->otype = def->value;
+-            return true;
+-        }
+-        if (trans->otype == def->value)
+-            break;
+-        last = trans;
+-        trans = trans->next;
++    new_ft = kzalloc(sizeof(*new_ft), GFP_KERNEL);
++    if (!new_ft) {
++        pr_err("add_filename_trans: alloc filename_trans failed\n");
++        goto out;
++    }
++    *new_ft = key;
++    new_ft->name = kstrdup(o, GFP_KERNEL);
++    if (!new_ft->name) {
++        pr_err("add_filename_trans: kstrdup name failed\n");
++        goto free_ft;
+     }
+ 
+-    if (trans == NULL) {
+-        trans = (struct filename_trans_datum *)kcalloc(1, sizeof(*trans), GFP_KERNEL);
+-        if (!trans) {
+-            pr_err("add_filename_trans: alloc filename_trans_datum failed\n");
+-            goto out;
+-        }
+-        new_key = (struct filename_trans_key *)kzalloc(sizeof(*new_key), GFP_KERNEL);
+-        if (!new_key) {
+-            pr_err("add_filename_trans: alloc filename_trans_key failed\n");
+-            goto free_trans;
+-        }
+-        *new_key = key;
+-        new_key->name = kstrdup(key.name, GFP_KERNEL);
+-        if (!new_key->name) {
+-            pr_err("add_filename_trans: kstrdup name failed\n");
+-            goto free_key;
+-        }
+-        trans->next = last;
+-        trans->otype = def->value;
+-        rc = hashtab_insert(&db->filename_trans, new_key, trans, filenametr_key_params);
+-        if (rc) {
+-            pr_err("add_filename_trans: hashtab_insert failed: %d\n", rc);
+-            goto free_name;
+-        }
++    datum = kzalloc(sizeof(*datum), GFP_KERNEL);
++    if (!datum) {
++        pr_err("add_filename_trans: alloc filename_trans_datum failed\n");
++        goto free_name;
++    }
++    datum->otype = def->value;
++
++    rc = hashtab_insert(db->filename_trans, new_ft, datum);
++    if (rc) {
++        pr_err("add_filename_trans: hashtab_insert failed: %d\n", rc);
++        goto free_datum;
+     }
+ 
+-    db->compat_filename_trans_count++;
+-    return ebitmap_set_bit(&trans->stypes, src->value - 1, 1) == 0;
++    /* 与 policydb.c:1932 一致：记录带 filename transition 的目标类型 */
++    ebitmap_set_bit(&db->filename_trans_ttypes, tgt->value, 1);
++    return true;
+ 
++free_datum:
++    kfree(datum);
+ free_name:
+-    kfree(new_key->name);
+-free_key:
+-    kfree(new_key);
+-free_trans:
+-    kfree(trans);
++    kfree(new_ft->name);
++free_ft:
++    kfree(new_ft);
+ out:
+     return false;
+ }
+@@ -947,17 +939,17 @@ bool ksu_genfscon(struct policydb *db, const char *fs_name, const char *path, co
+ 
+ // ======== sepolicy ========
+ 
+-void ksu_destroy_sepolicy(struct selinux_policy *pol)
++void ksu_destroy_sepolicy(struct selinux_ss *pol)
+ {
+     policydb_destroy(&pol->policydb);
+     kfree(pol);
+ }
+ 
+-struct selinux_policy *ksu_dup_sepolicy(struct selinux_policy *old_pol)
++struct selinux_ss *ksu_dup_sepolicy(struct selinux_ss *old_pol)
+ {
+     int ret;
+     size_t len;
+-    struct selinux_policy *new_pol;
++    struct selinux_ss *new_pol;
+     void *data;
+     struct policy_file fp;
+ 
+diff --git a/kernel/selinux/sepolicy.h b/kernel/selinux/sepolicy.h
+index 06498aa..8c9d3ec 100644
+--- a/kernel/selinux/sepolicy.h
++++ b/kernel/selinux/sepolicy.h
+@@ -2,12 +2,24 @@
+ #define __KSU_H_SEPOLICY
+ 
+ #include <linux/types.h>
++#include <linux/version.h>
+ 
++#include "ss/hashtab.h"
+ #include "ss/policydb.h"
++#include "ss/symtab.h"
++
++// symtab_search/symtab_insert are introduced on 5.9.0:
++// https://elixir.bootlin.com/linux/v5.9-rc1/source/security/selinux/ss/symtab.h
++// 5.4 keeps the raw hashtab in struct symtab (symtab.h: struct symtab { struct
++// hashtab *table; u32 nprim; }), so route to hashtab_search/insert directly.
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)
++#define symtab_search(s, name) hashtab_search((s)->table, name)
++#define symtab_insert(s, name, datum) hashtab_insert((s)->table, name, datum)
++#endif
+ 
+-struct selinux_policy *ksu_dup_sepolicy(struct selinux_policy *old_pol);
++struct selinux_ss *ksu_dup_sepolicy(struct selinux_ss *old_pol);
+ 
+-void ksu_destroy_sepolicy(struct selinux_policy *orig);
++void ksu_destroy_sepolicy(struct selinux_ss *orig);
+ 
+ // Operation on types
+ bool ksu_type(struct policydb *db, const char *name, const char *attr);

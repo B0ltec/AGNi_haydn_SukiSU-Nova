@@ -127,7 +127,20 @@ jobs:
           rm -rf KernelSU drivers/kernelsu
           git clone --depth=1 --branch main \
             https://github.com/SukiSU-Nova/SukiSU-Nova KernelSU
+          # 固定 commit：下面所有 sed/perl 与 .github/patches/*.patch 都是对着这个
+          # 版本的行号/上下文写的，main 一动就会 apply 失败。
+          git -C KernelSU fetch --depth=1 origin \
+            1439545f12bffe0263690ba862139b70ee5f20cf
+          git -C KernelSU checkout --detach FETCH_HEAD
+          git -C KernelSU log --oneline -1
           ln -s ../KernelSU/kernel drivers/kernelsu
+
+          # 5.4 移植补丁（SELinux 层）：struct selinux_policy -> selinux_ss、
+          # 5.9+ sidtab 条目 API 降级、三参数 hashtab、policydb 原地换内容等。
+          # 详细依据见 patch 内注释，每处都标注了 5.4 源码行号。
+          git -C KernelSU apply -p1 --verbose \
+            "$GITHUB_WORKSPACE/.github/patches/ksu-54-selinux.patch"
+          git -C KernelSU diff --stat
 
           # 这棵树被旧版 KernelSU 打过源码补丁：fs/{open,stat,exec,read_write}.c 里
           # 无条件调用了 ksu_handle_faccessat/stat/execveat/vfs_read。SukiSU-Nova 走
