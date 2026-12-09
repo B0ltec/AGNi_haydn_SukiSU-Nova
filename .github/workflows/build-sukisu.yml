@@ -275,9 +275,9 @@ jobs:
             # 仅对外部模块编译定义 KSU_LKM_STOCK54_ABI，阶段1编 vmlinux 时保持原样零风险，
             # 阶段2编 kernelsu.ko 时精确对齐 tasks=0x550 / thread_node=0x710 / real_cred=0x800 /
             # signal=0x848 / seccomp=0x8b8。
-            perl -0777 -pi -e 's{#ifdef CONFIG_SCHED_WALT\n\tstruct walt_task_struct\t\twts;\n#endif}{#ifdef CONFIG_SCHED_WALT\n#ifdef KSU_LKM_STOCK54_ABI\n\tchar\t\t\t\t_ksu_wts_pad[sizeof(struct walt_task_struct) - 48];\n#else\n\tstruct walt_task_struct\t\twts;\n#endif\n#endif}s' \
+            perl -0777 -pi -e 's{#ifdef CONFIG_SCHED_WALT\n\tstruct walt_task_struct\t\twts;\n#endif}{#ifdef CONFIG_SCHED_WALT\n#ifdef KSU_LKM_STOCK54_ABI\n\tstruct { bool wake_up_idle; char _pad[sizeof(struct walt_task_struct) - 48 - 1]; } __aligned(8) wts;\n#else\n\tstruct walt_task_struct\t\twts;\n#endif\n#endif}s' \
               include/linux/sched.h
-            grep -n '_ksu_wts_pad' include/linux/sched.h
+            grep -n 'KSU_LKM_STOCK54_ABI' include/linux/sched.h
             sed -i '1i ccflags-y += -DKSU_LKM_STOCK54_ABI' KernelSU/kernel/Kbuild
           fi
           head -4 KernelSU/kernel/Kbuild
