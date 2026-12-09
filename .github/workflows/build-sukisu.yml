@@ -270,6 +270,17 @@ jobs:
 
           sed -i '1i ccflags-y += -include $(srctree)/drivers/kernelsu/ksu_54compat.h' \
             KernelSU/kernel/Kbuild
+
+          # 修复 SukiSU-Nova 上游 late_load 崩溃：late_load 模式下 init.c 跳过了 ksu_ksud_init()，
+          # 导致 stop_input_hook_work 未执行 INIT_WORK（全零）。软重启或 ctl.restart zygote
+          # 触发 exec app_process -Xzygote -> on_post_fs_data() -> ksu_stop_input_hook_runtime()
+          # -> schedule_work(&stop_input_hook_work) 时会在 __queue_work 中空指针 panic。
+          perl -0777 -pi -e 's{(void ksu_stop_input_hook_runtime\(void\)\n\{\n)}{$1    if (ksu_late_loaded)\n        return;\n}s' \
+            KernelSU/kernel/runtime/ksud_integration.c
+          perl -0777 -pi -e 's{(void on_post_fs_data\(void\)\n\{\n)}{$1    extern bool ksu_late_loaded;\n    if (ksu_late_loaded)\n        return;\n}s' \
+            KernelSU/kernel/runtime/boot_event.c
+          grep -n -A3 'void ksu_stop_input_hook_runtime' KernelSU/kernel/runtime/ksud_integration.c
+          grep -n -A3 'void on_post_fs_data' KernelSU/kernel/runtime/boot_event.c
           if [ "${{ inputs.target }}" != "kernel" ]; then
             # AGNi 的 struct walt_task_struct 比原厂 5.4.274-qgki 多 48 字节（SukiSU 不访问 wts）。
             # 仅对外部模块编译定义 KSU_LKM_STOCK54_ABI，阶段1编 vmlinux 时保持原样零风险，
