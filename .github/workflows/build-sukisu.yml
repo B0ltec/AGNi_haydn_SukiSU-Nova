@@ -270,7 +270,17 @@ jobs:
 
           sed -i '1i ccflags-y += -include $(srctree)/drivers/kernelsu/ksu_54compat.h' \
             KernelSU/kernel/Kbuild
-          head -3 KernelSU/kernel/Kbuild
+          if [ "${{ inputs.target }}" != "kernel" ]; then
+            # AGNi 的 struct walt_task_struct 比原厂 5.4.274-qgki 多 48 字节（SukiSU 不访问 wts）。
+            # 仅对外部模块编译定义 KSU_LKM_STOCK54_ABI，阶段1编 vmlinux 时保持原样零风险，
+            # 阶段2编 kernelsu.ko 时精确对齐 tasks=0x550 / thread_node=0x710 / real_cred=0x800 /
+            # signal=0x848 / seccomp=0x8b8。
+            perl -0777 -pi -e 's{#ifdef CONFIG_SCHED_WALT\n\tstruct walt_task_struct\t\twts;\n#endif}{#ifdef CONFIG_SCHED_WALT\n#ifdef KSU_LKM_STOCK54_ABI\n\tchar\t\t\t\t_ksu_wts_pad[sizeof(struct walt_task_struct) - 48];\n#else\n\tstruct walt_task_struct\t\twts;\n#endif\n#endif}s' \
+              include/linux/sched.h
+            grep -n '_ksu_wts_pad' include/linux/sched.h
+            sed -i '1i ccflags-y += -DKSU_LKM_STOCK54_ABI' KernelSU/kernel/Kbuild
+          fi
+          head -4 KernelSU/kernel/Kbuild
 
           grep -q 'kernelsu' drivers/Makefile || \
             echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
@@ -373,11 +383,12 @@ jobs:
               DEFINE(OFF_TASK_MM, offsetof(struct task_struct, mm));
               DEFINE(OFF_TASK_REAL_CRED, offsetof(struct task_struct, real_cred));
               DEFINE(OFF_TASK_CRED, offsetof(struct task_struct, cred));
+              DEFINE(OFF_TASK_SECCOMP, offsetof(struct task_struct, seccomp));
               DEFINE(SZ_CRED, sizeof(struct cred));
               DEFINE(SZ_MODULE, sizeof(struct module));
           }
           EOF
-          clang --target=aarch64-linux-gnu -D__KERNEL__ -O2 -nostdinc \
+          clang --target=aarch64-linux-gnu -D__KERNEL__ -DKSU_LKM_STOCK54_ABI -O2 -nostdinc \
             -isystem "$(clang -print-file-name=include)" \
             -Iarch/arm64/include -Iout/arch/arm64/include/generated \
             -Iinclude -Iout/include -Iarch/arm64/include/uapi \
@@ -387,10 +398,12 @@ jobs:
           echo "=== 关键结构体偏移校验 ==="
           grep -- '->' /tmp/check_abi_offsets.s
           TASKS_OFF="$(awk '/OFF_TASK_TASKS/{print $3}' /tmp/check_abi_offsets.s | tr -d '#$')"
+          REAL_CRED_OFF="$(awk '/OFF_TASK_REAL_CRED/{print $3}' /tmp/check_abi_offsets.s | tr -d '#$')"
           SIGNAL_OFF="$(awk '/OFF_TASK_SIGNAL/{print $3}' /tmp/check_abi_offsets.s | tr -d '#$')"
+          SECCOMP_OFF="$(awk '/OFF_TASK_SECCOMP/{print $3}' /tmp/check_abi_offsets.s | tr -d '#$')"
           MOD_SZ="$(awk '/SZ_MODULE/{print $3}' /tmp/check_abi_offsets.s | tr -d '#$')"
-          echo "tasks=${TASKS_OFF} (expect 1360/0x550), signal=${SIGNAL_OFF} (expect 2120/0x848), module=${MOD_SZ} (expect 896/0x380)"
-          if [ "$TASKS_OFF" != "1360" ] || [ "$SIGNAL_OFF" != "2120" ] || [ "$MOD_SZ" != "896" ]; then
+          echo "tasks=${TASKS_OFF}(1360) real_cred=${REAL_CRED_OFF}(2048) signal=${SIGNAL_OFF}(2120) seccomp=${SECCOMP_OFF}(2232) module=${MOD_SZ}(896)"
+          if [ "$TASKS_OFF" != "1360" ] || [ "$REAL_CRED_OFF" != "2048" ] || [ "$SIGNAL_OFF" != "2120" ] || [ "$SECCOMP_OFF" != "2232" ] || [ "$MOD_SZ" != "896" ]; then
             echo "ERROR: 结构体偏移与原厂 5.4.274-qgki 不一致，提前终止以避免白编 30 分钟！"
             exit 1
           fi
