@@ -295,14 +295,25 @@ jobs:
           if [ "${{ inputs.target }}" = "kernel" ]; then
             bash scripts/config --file "arch/arm64/configs/$DEFCONFIG" -e KSU
           else
-            bash scripts/config --file "arch/arm64/configs/$DEFCONFIG" -m KSU
+            # lkm / lkm-full 面向原厂 5.4.274-qgki 内核加载：
+            # 对齐全部 20 个核心头文件中与原厂 ikconfig 不同的结构体布局开关，
+            # 避免 task_struct.tasks (0x550 vs 0x470) 等偏移错位导致加载 Oops。
+            # （不直接整份替换原厂 config，避免带入 DEBUG_INFO_DWARF4 爆盘或 CORESIGHT 编不过。）
+            bash scripts/config --file "arch/arm64/configs/$DEFCONFIG" \
+              -m KSU \
+              -e SCHED_DEBUG -e SCHEDSTATS -e SCHED_INFO \
+              --set-val NR_CPUS 32 \
+              -e VMAP_STACK -e FUNCTION_ERROR_INJECTION \
+              -d VIRTUALIZATION -d KVM -d PREEMPT_NOTIFIERS -d MMU_NOTIFIER \
+              -d LRU_GEN -d LRU_GEN_ENABLED -d RTMM -d FS_HPB \
+              -d SYSVIPC -d SYSVIPC_SYSCTL -d SYSVIPC_COMPAT
           fi
 
       - name: Configure kernel
         run: |
           set -eux
           make O=out ARCH=arm64 "$DEFCONFIG"
-          grep -E '^CONFIG_(KSU|KSU_MANUAL_SU|KPM|KPROBES|EXT4_FS)=' out/.config || true
+          grep -E '^CONFIG_(KSU|KSU_MANUAL_SU|KPM|KPROBES|EXT4_FS|SCHED_DEBUG|SCHEDSTATS|SCHED_INFO|NR_CPUS|VMAP_STACK|VIRTUALIZATION|KVM|LRU_GEN|RTMM|FS_HPB|SYSVIPC)=' out/.config || true
 
       - name: Prepare and build kernelsu.ko (LKM target)
         if: ${{ inputs.target == 'lkm' }}
@@ -341,6 +352,44 @@ jobs:
         if: ${{ inputs.target == 'lkm-full' }}
         run: |
           set -euxo pipefail
+
+          # ---- 阶段 0：快速校验 task_struct 关键偏移（~1 分钟，避免白编 30 分钟 vmlinux）----
+          # 原厂 5.4.274-qgki 实测：offsetof(task_struct, tasks)=0x550，signal=0x848，cred size=0xa8
+          make -j"$(nproc)" O=out ARCH=arm64 modules_prepare
+          cat > /tmp/check_abi_offsets.c <<'EOF'
+          #include <linux/sched.h>
+          #include <linux/cred.h>
+          #include <linux/module.h>
+          #include <linux/kbuild.h>
+          void check_offsets(void) {
+              DEFINE(OFF_TASK_TASKS, offsetof(struct task_struct, tasks));
+              DEFINE(OFF_TASK_SIGNAL, offsetof(struct task_struct, signal));
+              DEFINE(OFF_TASK_PID, offsetof(struct task_struct, pid));
+              DEFINE(OFF_TASK_MM, offsetof(struct task_struct, mm));
+              DEFINE(OFF_TASK_REAL_CRED, offsetof(struct task_struct, real_cred));
+              DEFINE(OFF_TASK_CRED, offsetof(struct task_struct, cred));
+              DEFINE(SZ_CRED, sizeof(struct cred));
+              DEFINE(SZ_MODULE, sizeof(struct module));
+          }
+          EOF
+          clang --target=aarch64-linux-gnu -D__KERNEL__ -O2 -nostdinc \
+            -isystem "$(clang -print-file-name=include)" \
+            -Iarch/arm64/include -Iout/arch/arm64/include/generated \
+            -Iinclude -Iout/include -Iarch/arm64/include/uapi \
+            -Iout/arch/arm64/include/generated/uapi -Iinclude/uapi \
+            -Iout/include/generated/uapi -include include/linux/kconfig.h \
+            -S /tmp/check_abi_offsets.c -o /tmp/check_abi_offsets.s
+          echo "=== 关键结构体偏移校验 ==="
+          grep -- '->' /tmp/check_abi_offsets.s
+          TASKS_OFF="$(awk '/OFF_TASK_TASKS/{print $3}' /tmp/check_abi_offsets.s | tr -d '#$')"
+          SIGNAL_OFF="$(awk '/OFF_TASK_SIGNAL/{print $3}' /tmp/check_abi_offsets.s | tr -d '#$')"
+          MOD_SZ="$(awk '/SZ_MODULE/{print $3}' /tmp/check_abi_offsets.s | tr -d '#$')"
+          echo "tasks=${TASKS_OFF} (expect 1360/0x550), signal=${SIGNAL_OFF} (expect 2120/0x848), module=${MOD_SZ} (expect 896/0x380)"
+          if [ "$TASKS_OFF" != "1360" ] || [ "$SIGNAL_OFF" != "2120" ] || [ "$MOD_SZ" != "896" ]; then
+            echo "ERROR: 结构体偏移与原厂 5.4.274-qgki 不一致，提前终止以避免白编 30 分钟！"
+            exit 1
+          fi
+          rm -f /tmp/check_abi_offsets.c /tmp/check_abi_offsets.s
 
           # ---- 阶段 1：编 vmlinux，目的是拿到 Module.symvers ----
           # 为什么编 vmlinux 就够了（不编 dtbs、因此不需要 python2）：
