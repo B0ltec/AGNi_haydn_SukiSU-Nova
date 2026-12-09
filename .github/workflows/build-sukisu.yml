@@ -297,12 +297,14 @@ jobs:
           else
             # lkm / lkm-full 面向原厂 5.4.274-qgki 内核加载：
             # 对齐全部 20 个核心头文件中与原厂 ikconfig 不同的结构体布局开关，
-            # 避免 task_struct.tasks (0x550 vs 0x470) 等偏移错位导致加载 Oops。
-            # （不直接整份替换原厂 config，避免带入 DEBUG_INFO_DWARF4 爆盘或 CORESIGHT 编不过。）
+            # 避免 task_struct.tasks (0x550) 等偏移错位导致加载 Oops。
+            # 注意：
+            #   - 必须同时开 DEBUG_KERNEL，否则 SCHED_DEBUG/SCHEDSTATS/SCHED_INFO 会被 Kconfig 静默丢弃；
+            #   - AGNi 的 walt_task_struct 用 CONFIG_NR_CPUS 定义 curr_window_cpu[]（原厂 WALT 固定 8 核），
+            #     因此保持 NR_CPUS=8（sizeof(cpumask_t) 与 NR_CPUS=32 同样为 8 字节）。
             bash scripts/config --file "arch/arm64/configs/$DEFCONFIG" \
               -m KSU \
-              -e SCHED_DEBUG -e SCHEDSTATS -e SCHED_INFO \
-              --set-val NR_CPUS 32 \
+              -e DEBUG_KERNEL -e SCHED_DEBUG -e SCHEDSTATS -e SCHED_INFO \
               -e VMAP_STACK -e FUNCTION_ERROR_INJECTION \
               -d VIRTUALIZATION -d KVM -d PREEMPT_NOTIFIERS -d MMU_NOTIFIER \
               -d LRU_GEN -d LRU_GEN_ENABLED -d RTMM -d FS_HPB \
@@ -362,7 +364,10 @@ jobs:
           #include <linux/module.h>
           #include <linux/kbuild.h>
           void check_offsets(void) {
+              DEFINE(OFF_TASK_SE, offsetof(struct task_struct, se));
+              DEFINE(OFF_TASK_DL, offsetof(struct task_struct, dl));
               DEFINE(OFF_TASK_TASKS, offsetof(struct task_struct, tasks));
+              DEFINE(OFF_TASK_THREAD_NODE, offsetof(struct task_struct, thread_node));
               DEFINE(OFF_TASK_SIGNAL, offsetof(struct task_struct, signal));
               DEFINE(OFF_TASK_PID, offsetof(struct task_struct, pid));
               DEFINE(OFF_TASK_MM, offsetof(struct task_struct, mm));
