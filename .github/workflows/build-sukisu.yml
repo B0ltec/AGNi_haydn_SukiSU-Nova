@@ -314,7 +314,7 @@ jobs:
             #     因此保持 NR_CPUS=8（sizeof(cpumask_t) 与 NR_CPUS=32 同样为 8 字节）。
             bash scripts/config --file "arch/arm64/configs/$DEFCONFIG" \
               -m KSU \
-              -e DEBUG_KERNEL -e SCHED_DEBUG -e SCHEDSTATS -e SCHED_INFO \
+              -e DEBUG_KERNEL -d DEBUG_PREEMPT -e SCHED_DEBUG -e SCHEDSTATS -e SCHED_INFO \
               -e VMAP_STACK -e FUNCTION_ERROR_INJECTION \
               -d VIRTUALIZATION -d KVM -d PREEMPT_NOTIFIERS -d MMU_NOTIFIER \
               -d LRU_GEN -d LRU_GEN_ENABLED -d RTMM -d FS_HPB \
@@ -476,12 +476,12 @@ jobs:
             # 注意：这里不能用 `[ -n "$NM" ] && ...`，set -e 下 && 左侧为假会让脚本退出。
             if [ -n "$NM" ]; then
               "$NM" -u artifact/kernelsu.ko | wc -l
-              echo "=== 检查原厂 5.4.274 缺失的 4 个符号是否已消除 ==="
-              if "$NM" -u artifact/kernelsu.ko | grep -wE 'find_first_bit|path_mount|path_umount|seccomp_filter_release'; then
+              echo "=== 检查原厂 5.4.274 缺失符号是否已消除 ==="
+              if "$NM" -u artifact/kernelsu.ko | grep -wE 'find_first_bit|path_mount|path_umount|seccomp_filter_release|preempt_count_add|preempt_count_sub'; then
                 echo "ERROR: 仍存在原厂 5.4.274 不支持的符号！"
                 exit 1
               else
-                echo "OK: 4 个原厂 5.4 缺失符号已全部消除"
+                echo "OK: 原厂 5.4 缺失符号已全部消除"
               fi
             fi
           fi
